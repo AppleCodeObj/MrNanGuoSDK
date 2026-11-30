@@ -78,6 +78,67 @@ window?.rootViewController = MrNanGuoSDK.makeRootViewController()
 `YourLoginViewController` 由宿主 App 自行实现，不属于库。本库不含 `@main`、AppDelegate、Storyboard、entitlements 或宿主图片。
 SceneDelegate 项目请使用对应 scene 的 window。
 
+## 异步获取登录地址（1.1.0 起）
+
+当登录地址来自 CloudKit 等异步来源时，在主线程配置 `loginURLProvider`。提供器在首次登录请求时才执行，启动和创建根页面不会执行它：
+
+```swift
+import CloudKit
+import UIKit
+import MrNanGuoSDK
+
+MrNanGuoSDK.configure(.init(
+    launchImage: UIImage(named: "YourLaunchImage"),
+    loginURLProvider: {
+        let database = CKContainer(identifier: "iCloud.com.yourteam.appconfig").publicCloudDatabase
+        let record = try await database.record(for: CKRecord.ID(recordName: "LoginConfiguration"))
+        let text = (record["loginURL"] as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        guard let endpoint = URL(string: text) else { throw URLError(.badURL) }
+        return endpoint
+    },
+    loginURLProviderTimeout: 20,
+    makeLoginViewController: { YourLoginViewController() }
+))
+```
+
+将 Container、记录名、字段名和页面替换为宿主自己的值。CloudKit capability、权限和生产环境配置仍由宿主负责，SDK 不绑定 CloudKit 或某个 Container。
+
+- 一键登录、账号密码登录和苹果登录共用同一获取流程；获得有效地址后才发送登录请求。
+- 多个并发登录共用一次地址获取，但地址准备好后，各自的登录请求仍独立执行。宿主仍应禁用正在提交的按钮，防止重复登录。
+- 成功返回的地址缓存在内存中，后续登录直接复用；成功返回 `nil` 或空 URL 也会缓存，表示明确不使用网页登录。
+- 提供器抛错或超时不会缓存失败，下次登录重新获取。网络失败应 `throw`，不要用 `try?` 将失败转成 `nil`，也不要用 `URL(string: text)!` 强制解包。
+- 提供器默认超时 20 秒。正的有限超时最多为一天；非正数或非有限值使用默认值。超时不依赖提供器主动响应取消，晚到的旧结果会被忽略。
+- 同时传入 `loginURL` 和提供器时，以提供器为准；获取失败不会偷偷回退到固定地址。
+- 再次 `configure` 会清除地址缓存，并让旧配置下仍在等待或请求中的调用返回 `configurationChanged`。缓存不跨 App 启动持久化。
+
+建议使用明确区分成功和失败的新接口：
+
+```swift
+MNGSessionService.shared.requestLoginResult(
+    type: "\(String.mngRandomToken())cl",
+    code: String().mngClientIdentifier
+) { result in
+    switch result {
+    case .success(let path):
+        if path.isEmpty {
+            // 配置明确为空，或登录接口未返回网页地址：继续宿主的登录流程。
+        } else {
+            // 登录地址已保存，可切换至 MrNanGuoSDK.makeWebViewController()。
+        }
+    case .failure(let error):
+        // 结束页面等待状态并提示重试；不要把失败当成本地登录指令。
+        // error 可区分 configurationFailed、configurationTimedOut、invalidLoginURL 等情况。
+        print(error.localizedDescription)
+    }
+}
+```
+
+所有登录回调都在主线程异步执行。原来的 `requestLogin(type:code:completion:)` 也会等待提供器：成功时回调地址或空字符串，失败时回调 `nil`。不传提供器的固定 `loginURL` 接入保持兼容。
+
+此接口从 `1.1.0` 起提供；`1.0.1` 及更早版本不包含它。
+
 ## 宿主登录对接
 
 保留原有登录请求方法和服务端协议。以一键登录为例：
@@ -121,13 +182,13 @@ MNGSessionService.shared.requestLogin(
 公共 Specs 中发布成功后，宿主可使用：
 
 ```ruby
-pod 'MrNanGuoSDK', '~> 1.0'
+pod 'MrNanGuoSDK', '~> 1.1'
 ```
 
 也可以直接从 Git tag 接入：
 
 ```ruby
-pod 'MrNanGuoSDK', :git => 'https://github.com/AppleCodeObj/MrNanGuoSDK.git', :tag => '1.0.1'
+pod 'MrNanGuoSDK', :git => 'https://github.com/AppleCodeObj/MrNanGuoSDK.git', :tag => '1.1.0'
 ```
 
 维护者发布新版本时，先更新 podspec 版本号、提交源码并推送同名 tag，再执行：
@@ -150,3 +211,7 @@ pod trunk push MrNanGuoSDK.podspec --allow-warnings
 ## 1.0.1 更新
 
 `loginURL` 支持 `nil`。空地址、相对地址、缺少主机名及非 HTTP(S) 地址不再导致配置阶段崩溃。发起登录时才校验；无效地址不发网络请求，在主线程异步回调 `nil`。外部字符串请使用 `URL(string: value)`，不使用强制解包 `!`。
+
+## 1.1.0 更新
+
+新增异步 `loginURLProvider`、并发共享地址获取、成功结果缓存、默认 20 秒的获取超时与明确错误类型的 `requestLoginResult` 接口。原 `requestLogin` 保留 `nil`（失败）、空字符串（继续宿主流程）及地址字符串的返回约定。共 8 项回归测试覆盖异步获取与旧接口兼容行为。

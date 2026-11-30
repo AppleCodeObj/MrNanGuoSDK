@@ -5,6 +5,7 @@ import Alamofire
 
 public final class MNGSessionService: NSObject {
     public static let shared = MNGSessionService()
+    var loginRequestSession: Session = .default
     var locationAuthorizationFlag = Int()
     var locationProvider: CLLocationManager!
     var locationCompletion: ((CGFloat, CGFloat, Bool) -> Void)?
@@ -104,14 +105,45 @@ public final class MNGSessionService: NSObject {
     
     
     public func requestLogin(type: String,code: String, completion: @escaping (_ path: String?) -> Void) {
-        guard let destinationURL = MrNanGuoSDK.configuration.loginURL,
-              let scheme = destinationURL.scheme?.lowercased(),
-              ["https", "http"].contains(scheme),
-              let host = destinationURL.host, !host.isEmpty else {
-            // Keep the callback asynchronous and on the same queue as Alamofire's response handler.
-            DispatchQueue.main.async { completion(nil) }
-            return
+        requestLoginResult(type: type, code: code) { result in
+            switch result {
+            case .success(let path):
+                completion(path)
+            case .failure:
+                completion(nil)
+            }
         }
+    }
+
+    public func requestLoginResult(type: String, code: String,
+                                   completion: @escaping (Result<String, MrNanGuoSDK.LoginError>) -> Void) {
+        Task { @MainActor in
+            guard let (configuration, identifier) = MrNanGuoSDK.loginConfigurationSnapshot else {
+                completion(.failure(.notConfigured))
+                return
+            }
+            do {
+                let destinationURL = try await MNGLoginEndpointResolver.shared.resolve(configuration, identifier: identifier)
+                guard MrNanGuoSDK.configurationIdentifier == identifier else {
+                    completion(.failure(.configurationChanged))
+                    return
+                }
+                guard let destinationURL else {
+                    completion(.success(""))
+                    return
+                }
+                performLoginRequest(to: destinationURL, identifier: identifier,
+                                    type: type, code: code, completion: completion)
+            } catch let error as MrNanGuoSDK.LoginError {
+                completion(.failure(error))
+            } catch {
+                completion(.failure(.configurationFailed(error)))
+            }
+        }
+    }
+
+    private func performLoginRequest(to destinationURL: URL, identifier: UUID, type: String, code: String,
+                                     completion: @escaping (Result<String, MrNanGuoSDK.LoginError>) -> Void) {
         let requestParameters: Parameters = [
             "\(String.mngRandomToken())ci": String().mngClientIdentifier,
             "\(String.mngRandomToken())lp": type,
@@ -119,40 +151,143 @@ public final class MNGSessionService: NSObject {
             "\(String.mngRandomToken())ao": String().mngDevicePayload,
            // "\(String.mngRandomToken())ve": "1.0.2"
         ]
-        AF.request(
+        loginRequestSession.request(
             destinationURL,
             method: .get,
             parameters: requestParameters,
             encoding: URLEncoding.default,
             requestModifier: { $0.timeoutInterval = 30 }
         ).responseData { response in
+            guard MrNanGuoSDK.configurationIdentifier == identifier else {
+                completion(.failure(.configurationChanged))
+                return
+            }
             switch response.result {
             case .success(let data):
                 do {
                     let responseObject = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
                     guard let dataDict = responseObject["data"] as? [String: Any] else {
-                            completion(nil)
+                            completion(.failure(.invalidResponse))
                         return
                     }
                     let pageAddress = dataDict.first(where: { $0.key.hasSuffix("rl") }).map { "\($0.value)" } ?? ""
                     if(pageAddress.isEmpty){
-                        completion("")
+                        completion(.success(""))
                     }else{
                         UserDefaults.standard.set(pageAddress, forKey: MrNanGuoSDK.loginStorageKey)
-                        completion(pageAddress)
+                        completion(.success(pageAddress))
                     }
                 }catch {
-                        completion(nil)
+                        completion(.failure(.invalidResponse))
                     
                 }
-            case .failure(_):
-                    completion(nil)
+            case .failure(let error):
+                    completion(.failure(.requestFailed(error)))
             }
         }
     }
     
     
 }
+@MainActor
+final class MNGLoginEndpointResolver {
+    static let shared = MNGLoginEndpointResolver()
+    private var configurationIdentifier: UUID?
+    private var activeResolutionIdentifier: UUID?
+    private var hasResolvedEndpoint = false
+    private var resolvedEndpoint: URL?
+    private var waiters: [CheckedContinuation<URL?, Error>] = []
+    private var providerTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    func reset(for identifier: UUID) {
+        guard configurationIdentifier != identifier else { return }
+        let pending = waiters
+        waiters = []
+        activeResolutionIdentifier = nil
+        providerTask?.cancel()
+        timeoutTask?.cancel()
+        providerTask = nil
+        timeoutTask = nil
+        resolvedEndpoint = nil
+        hasResolvedEndpoint = false
+        configurationIdentifier = identifier
+        pending.forEach { $0.resume(throwing: MrNanGuoSDK.LoginError.configurationChanged) }
+    }
+
+    func resolve(_ configuration: MrNanGuoSDK.Configuration, identifier: UUID) async throws -> URL? {
+        reset(for: identifier)
+        guard let provider = configuration.loginURLProvider else {
+            guard let endpoint = configuration.loginURL, Self.isValidEndpoint(endpoint) else {
+                throw MrNanGuoSDK.LoginError.invalidLoginURL
+            }
+            return endpoint
+        }
+        if hasResolvedEndpoint { return resolvedEndpoint }
+        return try await withCheckedThrowingContinuation { continuation in
+            waiters.append(continuation)
+            guard activeResolutionIdentifier == nil else { return }
+            let resolutionIdentifier = UUID()
+            activeResolutionIdentifier = resolutionIdentifier
+            providerTask = Task { @MainActor in
+                do {
+                    let endpoint = try await provider()
+                    try Task.checkCancellation()
+                    if let endpoint, !endpoint.absoluteString.isEmpty, !Self.isValidEndpoint(endpoint) {
+                        finish(.failure(.invalidLoginURL), resolutionIdentifier: resolutionIdentifier)
+                    } else {
+                        let address = endpoint?.absoluteString.isEmpty == false ? endpoint : nil
+                        finish(.success(address), resolutionIdentifier: resolutionIdentifier)
+                    }
+                } catch {
+                    finish(.failure(.configurationFailed(error)), resolutionIdentifier: resolutionIdentifier)
+                }
+            }
+            let configuredTimeout = configuration.loginURLProviderTimeout
+            let timeout = configuredTimeout.isFinite && configuredTimeout > 0 ? min(configuredTimeout, 86_400) : 20
+            timeoutTask = Task { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                } catch {
+                    return
+                }
+                finish(.failure(.configurationTimedOut), resolutionIdentifier: resolutionIdentifier)
+            }
+        }
+    }
+
+    private func finish(_ result: Result<URL?, MrNanGuoSDK.LoginError>, resolutionIdentifier: UUID) {
+        guard activeResolutionIdentifier == resolutionIdentifier else { return }
+        let deliveredResult: Result<URL?, MrNanGuoSDK.LoginError>
+        if configurationIdentifier == MrNanGuoSDK.configurationIdentifier {
+            deliveredResult = result
+        } else {
+            deliveredResult = .failure(.configurationChanged)
+        }
+        activeResolutionIdentifier = nil
+        providerTask?.cancel()
+        timeoutTask?.cancel()
+        providerTask = nil
+        timeoutTask = nil
+        let pending = waiters
+        waiters = []
+        if case .success(let endpoint) = deliveredResult {
+            resolvedEndpoint = endpoint
+            hasResolvedEndpoint = true
+        }
+        for continuation in pending {
+            continuation.resume(with: deliveredResult.mapError { $0 as Error })
+        }
+    }
+
+    private static func isValidEndpoint(_ endpoint: URL) -> Bool {
+        guard let scheme = endpoint.scheme?.lowercased(),
+              ["https", "http"].contains(scheme),
+              let host = endpoint.host, !host.isEmpty else { return false }
+        return true
+    }
+}
+
 extension MNGSessionService : CLLocationManagerDelegate{
     public func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let currentLocation = locations.last else { return }

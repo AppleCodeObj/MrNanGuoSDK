@@ -4,21 +4,63 @@ import Alamofire
 
 /// Configure once on the main thread before creating any library screens.
 public enum MrNanGuoSDK {
+    public typealias LoginURLProvider = @MainActor () async throws -> URL?
+
+    public enum LoginError: LocalizedError {
+        case notConfigured
+        case invalidLoginURL
+        case configurationTimedOut
+        case configurationChanged
+        case configurationFailed(Error)
+        case requestFailed(Error)
+        case invalidResponse
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "The login service has not been configured."
+            case .invalidLoginURL:
+                return "The login address is invalid."
+            case .configurationTimedOut:
+                return "Getting the login address timed out. Please try again."
+            case .configurationChanged:
+                return "The login configuration changed. Please try again."
+            case .configurationFailed:
+                return "Could not get the login address. Please check your network and try again."
+            case .requestFailed:
+                return "Could not sign in. Please try again."
+            case .invalidResponse:
+                return "The login service returned an invalid response."
+            }
+        }
+    }
+
     public struct Configuration {
         public let launchImage: UIImage?
         /// Optional endpoint. Invalid or absent endpoints fail the login request without trapping.
         public let loginURL: URL?
+        public let loginURLProvider: LoginURLProvider?
+        public let loginURLProviderTimeout: TimeInterval
         public let makeLoginViewController: () -> UIViewController
 
         public init(launchImage: UIImage?, loginURL: URL? = nil,
+                    loginURLProvider: LoginURLProvider? = nil,
+                    loginURLProviderTimeout: TimeInterval = 20,
                     makeLoginViewController: @escaping () -> UIViewController) {
             self.launchImage = launchImage
             self.loginURL = loginURL
+            self.loginURLProvider = loginURLProvider
+            self.loginURLProviderTimeout = loginURLProviderTimeout
             self.makeLoginViewController = makeLoginViewController
         }
     }
 
     private static var storedConfiguration: Configuration?
+    private(set) static var configurationIdentifier = UUID()
+    static var loginConfigurationSnapshot: (Configuration, UUID)? {
+        guard let storedConfiguration else { return nil }
+        return (storedConfiguration, configurationIdentifier)
+    }
     static var configuration: Configuration {
         guard let configuration = storedConfiguration else {
             preconditionFailure("Call MrNanGuoSDK.configure before using MrNanGuoSDK.")
@@ -29,6 +71,12 @@ public enum MrNanGuoSDK {
     public static func configure(_ configuration: Configuration) {
         precondition(Thread.isMainThread, "Configure MrNanGuoSDK on the main thread.")
         storedConfiguration = configuration
+        let identifier = UUID()
+        configurationIdentifier = identifier
+        Task { @MainActor in
+            guard configurationIdentifier == identifier else { return }
+            MNGLoginEndpointResolver.shared.reset(for: identifier)
+        }
     }
 
     // Persist the generated key itself so every read/write and subsequent launch uses the same key.
