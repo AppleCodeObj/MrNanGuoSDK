@@ -125,7 +125,8 @@ MNGSessionService.shared.requestLoginResult(
         if path.isEmpty {
             // 配置明确为空，或登录接口未返回网页地址：继续宿主的登录流程。
         } else {
-            // 登录地址已保存，可切换至 MrNanGuoSDK.makeWebViewController()。
+            // 地址有效时进入网页。
+            MrNanGuoSDK.openLoginPage(path, in: self.view.window)
         }
     case .failure(let error):
         // 结束页面等待状态并提示重试；不要把失败当成本地登录指令。
@@ -156,8 +157,7 @@ MNGSessionService.shared.requestLogin(
         // 没有返回网页地址，由宿主继续自己的登录流程。
         return
     }
-    // 登录地址已由库保存。
-    self.view.window?.rootViewController = MrNanGuoSDK.makeWebViewController()
+    MrNanGuoSDK.openLoginPage(path, in: self.view.window)
 }
 ```
 
@@ -166,6 +166,8 @@ MNGSessionService.shared.requestLogin(
 登录按钮、输入框、Apple 授权流程、错误提示及宿主自己的登录逻辑均由宿主实现。
 
 ## 随机缓存 key
+
+从 `1.2.0` 起，`makeRootViewController()` 校验并恢复已保存的 HTTPS 网页地址。缓存为空或格式无效时，SDK 使用 `makeLoginViewController` 显示登录页。收到非空登录结果后，宿主可调用 `openLoginPage(_:in:)`，地址无效时会留在当前页面。
 
 首次使用生成 UUID，UUID 本身保存在当前 App 的 UserDefaults 中。启动判断、登录成功写入、WebView 加载读取都共用这个随机 key，App 重启后也保持一致。每个宿主 App 的记录独立。清除 App 数据后会重新生成。
 原项目的 `login_success` 和旧 `ReactWeb` 命名空间的缓存不迁移，首次接入需重新登录。
@@ -182,13 +184,13 @@ MNGSessionService.shared.requestLogin(
 公共 Specs 中发布成功后，宿主可使用：
 
 ```ruby
-pod 'MrNanGuoSDK', '~> 1.1'
+pod 'MrNanGuoSDK', '~> 1.2'
 ```
 
 也可以直接从 Git tag 接入：
 
 ```ruby
-pod 'MrNanGuoSDK', :git => 'https://github.com/AppleCodeObj/MrNanGuoSDK.git', :tag => '1.1.0'
+pod 'MrNanGuoSDK', :git => 'https://github.com/AppleCodeObj/MrNanGuoSDK.git', :tag => '1.2.0'
 ```
 
 维护者发布新版本时，先更新 podspec 版本号、提交源码并推送同名 tag，再执行：

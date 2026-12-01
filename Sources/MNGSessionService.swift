@@ -174,7 +174,9 @@ public final class MNGSessionService: NSObject {
                     if(pageAddress.isEmpty){
                         completion(.success(""))
                     }else{
-                        UserDefaults.standard.set(pageAddress, forKey: MrNanGuoSDK.loginStorageKey)
+                        if MrNanGuoSDK.validatedLoginPageURL(pageAddress) != nil {
+                            UserDefaults.standard.set(pageAddress, forKey: MrNanGuoSDK.loginStorageKey)
+                        }
                         completion(.success(pageAddress))
                     }
                 }catch {

@@ -97,8 +97,27 @@ public enum MrNanGuoSDK {
     }
 
     public static func makeWebViewController() -> UIViewController {
-        _ = configuration
-        return MNGWebContentViewController()
+        let currentConfiguration = configuration
+        let path = UserDefaults.standard.string(forKey: loginStorageKey) ?? ""
+        guard let url = validatedLoginPageURL(path) else {
+            return currentConfiguration.makeLoginViewController()
+        }
+        return MNGWebContentViewController(pageURL: url)
+    }
+
+    /// Opens a page returned by a successful login, leaving the current page in place if the address is invalid.
+    @MainActor
+    @discardableResult
+    public static func openLoginPage(_ path: String, in window: UIWindow?) -> Bool {
+        guard let window, let url = validatedLoginPageURL(path) else { return false }
+        window.rootViewController = MNGWebContentViewController(pageURL: url)
+        return true
+    }
+
+    static func validatedLoginPageURL(_ path: String) -> URL? {
+        guard let url = URL(string: path), url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else { return nil }
+        return url
     }
 }
 
@@ -117,20 +136,26 @@ class MNGEntryViewController: UIViewController {
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        let destinationURL = String(format: "%@", UserDefaults.standard.string(forKey: MrNanGuoSDK.loginStorageKey) ?? "")
-        if(destinationURL.isEmpty){
-            DispatchQueue.main.async {
-                (self.view.window ?? UIWindow.mngActiveWindow)?.rootViewController = MrNanGuoSDK.configuration.makeLoginViewController()
-            }
-        }else{
-            DispatchQueue.main.async {
-                (self.view.window ?? UIWindow.mngActiveWindow)?.rootViewController =  MNGWebContentViewController()
-            }
+        DispatchQueue.main.async { [weak self] in
+            guard let window = self?.view.window else { return }
+            window.rootViewController = MrNanGuoSDK.makeWebViewController()
         }
     }
 }
     
     class MNGWebContentViewController: UIViewController {
+        private let pageURL: URL
+
+        init(pageURL: URL) {
+            self.pageURL = pageURL
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("Use init(pageURL:) to create this controller.")
+        }
+
         private lazy var loadingIndicator: UIActivityIndicatorView = {
             let indicator = UIActivityIndicatorView(style: .large)
             indicator.hidesWhenStopped = true
@@ -171,13 +196,8 @@ class MNGEntryViewController: UIViewController {
                 loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                 loadingIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor)
             ])
-            loadStoredPage()    
-        }
-        @objc private func  loadStoredPage(){
-            self.loadingIndicator.startAnimating()
-            if let destinationURL = URL(string:  UserDefaults.standard.string(forKey: MrNanGuoSDK.loginStorageKey) ?? "") {
-                self.contentWebView.load(URLRequest(url: destinationURL))
-            }
+            loadingIndicator.startAnimating()
+            contentWebView.load(URLRequest(url: pageURL))
         }
         @objc private  func dismissLoadingPlaceholder(){
                self.loadingIndicator.stopAnimating()
